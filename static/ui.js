@@ -808,9 +808,9 @@ async function populateModelDropdown(){
       renderModelDropdown();
       _positionModelDropdown();
     }
-    // Kick off a background live-model fetch for the active provider.
-    // This runs after the static list is already shown (no blocking flicker).
-    if(data.active_provider) _fetchLiveModels(data.active_provider, sel);
+    // Do not auto-fetch live/provider model catalogs on page load. The picker
+    // should reflect config.yaml-declared models only; remote catalog discovery
+    // is intentionally opt-in on the backend for debugging.
   }catch(e){
     // API unavailable -- keep the hardcoded HTML options as fallback
     console.warn('Failed to load models from server:',e.message);

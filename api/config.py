@@ -2452,6 +2452,131 @@ def _models_from_live_provider_ids(provider_id: str, live_ids: list[str]) -> lis
     return models
 
 
+def _config_only_model_groups(config_obj: dict, active_provider: str | None, default_model: str) -> dict:
+    """Build /api/models payload only from config.yaml-declared models.
+
+    This intentionally avoids Hermes CLI/provider catalog discovery and remote
+    /models calls. The dropdown should show user-declared config models, not
+    every model a provider account or remote catalog might expose.
+    """
+    providers_cfg = config_obj.get("providers", {})
+    if not isinstance(providers_cfg, dict):
+        providers_cfg = {}
+
+    def _provider_label(provider_id: str) -> str:
+        if provider_id in _PROVIDER_DISPLAY:
+            return _PROVIDER_DISPLAY[provider_id]
+        raw_cfg = providers_cfg.get(provider_id)
+        if isinstance(raw_cfg, dict):
+            label = str(raw_cfg.get("label") or raw_cfg.get("name") or "").strip()
+            if label:
+                return label
+        return str(provider_id or "Default").replace("_", " ").replace("-", " ").title()
+
+    def _models_from_config_value(value: object) -> list[dict]:
+        ids: list[str] = []
+
+        def _append(mid: object) -> None:
+            model_id = str(mid or "").strip()
+            if model_id and model_id not in ids:
+                ids.append(model_id)
+
+        if isinstance(value, dict):
+            for model_id in value:
+                _append(model_id)
+        elif isinstance(value, list):
+            for item in value:
+                if isinstance(item, str):
+                    _append(item)
+                elif isinstance(item, dict):
+                    _append(item.get("id") or item.get("model") or item.get("name"))
+        elif isinstance(value, str):
+            _append(value)
+
+        return [{"id": mid, "label": _get_label_for_model(mid, [])} for mid in ids]
+
+    groups: list[dict] = []
+    active_provider_id = str(active_provider or "").strip()
+
+    # Prefer the active provider first so the default/current provider is the
+    # first optgroup, then include every provider with explicit models declared
+    # in config.yaml.
+    provider_order: list[str] = []
+    if active_provider_id:
+        provider_order.append(active_provider_id)
+    for provider_id, provider_cfg in providers_cfg.items():
+        if provider_id == "only_configured":
+            continue
+        canonical_pid = _canonicalise_provider_id(provider_id)
+        pid = canonical_pid if canonical_pid in _PROVIDER_DISPLAY or canonical_pid in _PROVIDER_MODELS else str(provider_id)
+        pid_key = pid.replace("_", "-").lower()
+        seen_keys = {str(existing).replace("_", "-").lower() for existing in provider_order}
+        if pid and pid_key not in seen_keys:
+            provider_order.append(pid)
+
+    for provider_id in provider_order:
+        provider_cfg = providers_cfg.get(provider_id)
+        if provider_cfg is None:
+            # If active_provider is canonicalized differently from the raw config
+            # key, look up the matching raw provider key.
+            for raw_key, raw_cfg in providers_cfg.items():
+                if _canonicalise_provider_id(raw_key) == provider_id:
+                    provider_cfg = raw_cfg
+                    break
+        models = []
+        if isinstance(provider_cfg, dict):
+            models = _models_from_config_value(provider_cfg.get("models"))
+            if not models:
+                models = _models_from_config_value(provider_cfg.get("model"))
+        if models:
+            groups.append({
+                "provider": _provider_label(provider_id),
+                "provider_id": provider_id,
+                "models": models,
+            })
+
+    if default_model:
+        # Ensure model.default is always selectable even if the user forgot to
+        # include it in providers.<active>.models.
+        default_norm = str(default_model).strip().lower()
+        exists = any(
+            str(m.get("id") or "").strip().lower() == default_norm
+            for group in groups
+            for m in group.get("models", [])
+        )
+        if not exists:
+            target_group = None
+            for group in groups:
+                if active_provider_id and group.get("provider_id") == active_provider_id:
+                    target_group = group
+                    break
+            if target_group is None:
+                target_group = {
+                    "provider": _provider_label(active_provider_id or "default"),
+                    "provider_id": active_provider_id or "default",
+                    "models": [],
+                }
+                groups.insert(0, target_group)
+            target_group["models"].insert(0, {
+                "id": default_model,
+                "label": _get_label_for_model(default_model, groups),
+            })
+
+    badges = {}
+    if active_provider_id and default_model:
+        badge = {"role": "primary", "label": "Primary", "provider": active_provider_id}
+        badges[default_model] = badge
+        badges[f"{active_provider_id}/{default_model}"] = badge
+        badges[f"@{active_provider_id}:{default_model}"] = badge
+
+    return {
+        "active_provider": active_provider_id or None,
+        "default_model": default_model,
+        "configured_model_badges": badges,
+        "groups": groups,
+    }
+
+
 def _read_visible_codex_cache_model_ids() -> list[str]:
     """Return visible model slugs from Codex's local models_cache.json.
 
@@ -2653,6 +2778,14 @@ def get_available_models() -> dict:
                 cfg,
                 base_url=cfg_base_url,
             )
+
+        # Default WebUI model picker mode is config-only: show the models
+        # explicitly declared in config.yaml (providers.<name>.models plus
+        # model.default), and do not reach out to provider catalogs or /models
+        # endpoints. Set HERMES_WEBUI_ENABLE_REMOTE_MODEL_CATALOG=1 to restore
+        # the legacy discovery/enrichment path for debugging.
+        if not os.getenv("HERMES_WEBUI_ENABLE_REMOTE_MODEL_CATALOG", "").strip():
+            return _config_only_model_groups(cfg, active_provider, default_model)
 
         # 2. Read auth store (active_provider fallback + credential_pool inspection)
         auth_store = {}
